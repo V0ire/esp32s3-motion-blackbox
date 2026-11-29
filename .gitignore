@@ -1,0 +1,14 @@
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+.pio/
+.vscode/
+*.zip
+*.o
+*.a
+*.elf
+*.bin
+*.map
+.DS_Store
+Thumbs.db
