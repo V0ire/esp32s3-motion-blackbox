@@ -7,29 +7,30 @@ ESP32-S3 motion event recorder built on ESP-IDF v5.4 and FreeRTOS. It samples an
 | Component | Host Tested | Firmware Linked (`esp32s3`) | Hardware Verified |
 |---|---|---|---|
 | `blackbox_core` (+ modified `LwRB v3.3.0`) | **PASS** (`3/3` normal + ASan/UBSan) | **PASS** | **NO** (`UNVERIFIED ON HW`) |
-| `blackbox_storage` (CSV v1 + Phase 11 reader-lease) | **PASS** (`9/9`) | **PASS** | **NO** (`UNVERIFIED ON HW`) |
+| `blackbox_storage` (CSV v1 + reader-lease) | **PASS** (`9/9`) | **PASS** | **NO** (`UNVERIFIED ON HW`) |
 | `blackbox_imu_i2c` (`MPU6050`) | N/A | **PASS** | **NO** (`UNVERIFIED ON HW`) |
 | `blackbox_imu_spi` (`ADXL345`) | N/A | **PASS** | **NO** (`UNVERIFIED ON HW`) |
 | `blackbox_interface` (`SoftAP` + HTTP + LED) | N/A | **PASS** | **NO** (`UNVERIFIED ON HW`) |
-| Integrated `main/` FreeRTOS Application | N/A | **PASS** | **NO** (`GPIO_NUM_NC` safe defaults) |
+| Integrated `main/` FreeRTOS Application | N/A | **PASS** (`791 KB` / `2 MB` app) | **NO** (`GPIO_NUM_NC` defaults) |
 
 ## Architecture Overview
 
-See [docs/INTEGRATION_HANDOFF.md](docs/INTEGRATION_HANDOFF.md) for Mermaid task, state-machine, and sequence diagrams.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for task, state-machine, and sequence diagrams plus data/RTOS contracts.
 
-- **Core 1 (Real-Time Capture):** Runs `capture_core_task` (Priority 10, `100 Hz` via `xTaskDelayUntil()`). Reads `MPU6050` and `ADXL345` and owns `blackbox_core` exclusively (no `mutex`, static `LwRB` ring buffer and `event_buf`).
+- **Core 1 (Real-Time Capture):** Runs `capture_core_task` (Priority 10, `100 Hz` via `xTaskDelayUntil()`). Reads `MPU6050` and `ADXL345` and owns `blackbox_core` exclusively (zero `mutex`, static `LwRB` ring buffer and `event_buf`).
 - **Core 0 (Storage, Network, UI):** Runs `storage_writer_task` (Priority 6, 8 KiB stack), ESP-IDF `SoftAP`/`httpd` (Priority 5, 8 KiB stack), and `ui_task` (Priority 2, 4 KiB stack).
-- **Zero-Blocking Handoff:** Two depth-1 FreeRTOS queues (`q_write_req`, `q_write_done`) pass frozen event metadata between cores. `event_buf` remains immutable until Core 0 finishes `.TMP` -> `fflush`/`fsync`/`fclose` -> rename `.CSV` and returns completion.
+- **Zero-Blocking Handoff:** Two depth-1 FreeRTOS queues (`q_write_req`, `q_write_done`) pass frozen event metadata between cores. `event_buf` stays immutable until Core 0 finishes `.TMP` -> `fflush`/`fsync`/`fclose` -> rename `.CSV` and returns completion.
 
-## Team & Component Ownership
+## Modular Components
 
-| Member | Component | Core Technical Scope |
-|---|---|---|
-| **Trialdy** | `components/blackbox_core/` + `main/` | Single-owner event FSM, record-safe `LwRB v3.3.0` (`lwrb_overwrite_records`), dual-core FreeRTOS orchestration |
-| **Aditya** | `components/blackbox_storage/` | SDSPI/FATFS mount (`format_if_mount_failed=false`), atomic `.TMP` -> `.CSV`, IEEE 802.3 `CRC-32`, static `mutex`, Phase 11 reader-lease |
-| **Dzikra** | `components/blackbox_imu_i2c/` | `MPU6050` 14-byte burst driver (`driver/i2c_master.h`), 35 ms wake-up, strict `WHO_AM_I == 0x68`, `<= 10 ms` timeout |
-| **Abraham** | `components/blackbox_imu_spi/` | `ADXL345` SPI Mode 3 driver (`SPI3_HOST`), `DMA_ATTR` static transfer buffers, `DEVID == 0xE5`, Full-Res `±16g` |
-| **Fakih** | `components/blackbox_interface/` | Wi-Fi `SoftAP` (`BlackBox_ESP32S3` / `192.168.4.1`), chunked 1 KiB reader-lease HTTP download, `portMUX_TYPE` status, LED / gated OLED |
+| Component | Technical Scope |
+|---|---|
+| `components/blackbox_core/` | Single-owner event FSM, record-safe `LwRB v3.3.0` (`lwrb_overwrite_records`), caller-owned static buffers, zero heap allocation |
+| `components/blackbox_storage/` | SDSPI/FATFS mount (`format_if_mount_failed=false`), atomic `.TMP` -> `.CSV`, IEEE 802.3 `CRC-32`, static `mutex`, lock-free status, concurrent reader-lease |
+| `components/blackbox_imu_i2c/` | `MPU6050` 14-byte burst driver (`driver/i2c_master.h`), 35 ms wake-up, strict `WHO_AM_I == 0x68`, `<= 10 ms` I2C timeout |
+| `components/blackbox_imu_spi/` | `ADXL345` SPI Mode 3 driver (`SPI3_HOST`), `DMA_ATTR` static transfer buffers, `DEVID == 0xE5`, Full-Res `±16g` |
+| `components/blackbox_interface/` | Wi-Fi `SoftAP` (`BlackBox_ESP32S3` / `192.168.4.1`), chunked 1 KiB reader-lease HTTP download, `portMUX_TYPE` status, LED / compile-time gated OLED |
+| `main/` | Dual-core FreeRTOS orchestrator, boot `event_id` recovery scan, `board_config.h` pinout & capture policy |
 
 ## Hardware & Bus Topology
 
@@ -69,8 +70,8 @@ gcc -std=c11 -Wall -Wextra -Werror -DBB_STORAGE_HOST_TEST -pthread \
   -o /tmp/test_bb_storage && /tmp/test_bb_storage
 ```
 
-## Documentation Index
+## Documentation
 
-- [docs/INTEGRATION_HANDOFF.md](docs/INTEGRATION_HANDOFF.md) — Architecture diagrams, data contracts, RTOS/Flash budgets, and 7-day plan.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System diagrams, data/concurrency contracts, FreeRTOS schedule, Flash/RAM budgets, and bus topology.
 - [components/blackbox_core/README.md](components/blackbox_core/README.md) & [UPSTREAM.md](components/blackbox_core/UPSTREAM.md) — Core API and `LwRB v3.3.0` modification provenance.
-- [components/blackbox_storage/README.md](components/blackbox_storage/README.md) — CSV v1 format, `CRC-32`, and Phase 11 reader-lease contract.
+- [components/blackbox_storage/README.md](components/blackbox_storage/README.md) — CSV v1 format, `CRC-32`, and reader-lease contract.
