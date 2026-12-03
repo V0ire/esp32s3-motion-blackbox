@@ -7,6 +7,7 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "nvs_flash.h"
 
 #include "board_config.h"
 #include "blackbox_core.h"
@@ -46,7 +47,7 @@ static QueueHandle_t s_q_write_req = NULL;
 static QueueHandle_t s_q_write_done = NULL;
 
 static bool s_mpu_ok = false;
-static bool s_adxl_ok = false;
+static bool s_bmi160_ok = false;
 static bool s_sd_ok = false;
 static uint32_t s_next_event_id = 1UL;
 
@@ -56,7 +57,7 @@ static uint8_t map_core_sensor_to_storage(bb_core_sensor_id_t sensor)
         return (uint8_t)BB_SENSOR_MPU6050_I2C;
     }
     if (sensor == BB_SENSOR_1) {
-        return (uint8_t)BB_SENSOR_ADXL345_SPI;
+        return (uint8_t)BB_SENSOR_BMI160_SPI;
     }
     return (uint8_t)BB_SENSOR_NONE;
 }
@@ -86,7 +87,7 @@ static uint32_t discover_next_event_id(void)
 
 static bb_sys_state_t map_interface_state(const bb_status_t *st)
 {
-    if (!s_sd_ok || (!s_mpu_ok && !s_adxl_ok)) {
+    if (!s_sd_ok || (!s_mpu_ok && !s_bmi160_ok)) {
         return BB_STATE_FAULT;
     }
     if (st->state == BB_STATE_POST_CAPTURE ||
@@ -198,15 +199,15 @@ static void capture_core_task(void *pvParameters)
             }
         }
 
-        /* 3. Read ADXL345 (SPI3_HOST) -> BB_SENSOR_1 */
-        if (s_adxl_ok) {
-            bb_adxl345_sample_t adxl;
-            if (bb_adxl345_read_sample(&adxl) == ESP_OK && adxl.timestamp_us >= 0) {
+        /* 3. Read BMI160 (SPI3_HOST) -> BB_SENSOR_1 */
+        if (s_bmi160_ok) {
+            bb_bmi160_sample_t bmi;
+            if (bb_bmi160_read_sample(&bmi) == ESP_OK && bmi.timestamp_us >= 0) {
                 bb_sample_t s1 = {
                     .sensor = BB_SENSOR_1,
                     .valid = 1U,
-                    .timestamp_us = (uint64_t)adxl.timestamp_us,
-                    .accel_mg = { adxl.accel_x_mg, adxl.accel_y_mg, adxl.accel_z_mg }
+                    .timestamp_us = (uint64_t)bmi.timestamp_us,
+                    .accel_mg = { bmi.accel_x_mg, bmi.accel_y_mg, bmi.accel_z_mg }
                 };
                 (void)bb_ingest(&s_core, &s1);
             }
@@ -243,7 +244,7 @@ static void capture_core_task(void *pvParameters)
             bb_interface_status_t ui_st = {
                 .state = map_interface_state(&st),
                 .imu_i2c_ok = s_mpu_ok,
-                .imu_spi_ok = s_adxl_ok,
+                .imu_spi_ok = s_bmi160_ok,
                 .sd_ok = (bb_storage_get_status() == BB_STORAGE_STATUS_READY),
                 .event_count = (uint32_t)st.completed_ok,
                 .ap_active = false,
@@ -258,6 +259,17 @@ void app_main(void)
 {
     ESP_LOGI(TAG, "ESP32-S3 Motion Event Black Box starting...");
 
+    /* 0. Initialize NVS before Wi-Fi PHY so RF calibration data persists cleanly. */
+    esp_err_t nvs_err = nvs_flash_init();
+    if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_LOGW(TAG, "Erasing NVS partition (%s)", esp_err_to_name(nvs_err));
+        (void)nvs_flash_erase();
+        nvs_err = nvs_flash_init();
+    }
+    if (nvs_err != ESP_OK) {
+        ESP_LOGW(TAG, "nvs_flash_init failed (%s) — continuing without NVS", esp_err_to_name(nvs_err));
+    }
+
     /* 1. Bring up SoftAP + HTTP + local status first so DEGRADED telemetry is always reachable. */
     bb_interface_set_led_gpio(BB_LED_PIN);
     esp_err_t err = bb_interface_init();
@@ -268,10 +280,16 @@ void app_main(void)
         ESP_LOGE(TAG, "Interface startup failed (%s)", esp_err_to_name(err));
     }
 
-    /* 2. Mount microSD (SPI2_HOST) if physical pins are configured. */
+    /* 2. Mount SD card (SPI2_HOST) if physical pins are configured. */
     if (BB_SD_PIN_CS == GPIO_NUM_NC) {
         ESP_LOGW(TAG, "SD pins TBD (GPIO_NUM_NC) — running in DEGRADED (no storage) mode");
     } else {
+        /* Enable internal pull-ups on SDSPI lines to aid passive SD breakouts (e.g. 16-pin HW-203). */
+        (void)gpio_set_pull_mode(BB_SD_PIN_MOSI, GPIO_PULLUP_ONLY);
+        (void)gpio_set_pull_mode(BB_SD_PIN_MISO, GPIO_PULLUP_ONLY);
+        (void)gpio_set_pull_mode(BB_SD_PIN_SCLK, GPIO_PULLUP_ONLY);
+        (void)gpio_set_pull_mode(BB_SD_PIN_CS,   GPIO_PULLUP_ONLY);
+
         bb_storage_config_t sd_cfg = BB_STORAGE_CONFIG_DEFAULT();
         sd_cfg.host_id        = BB_SD_SPI_HOST;
         sd_cfg.gpio_mosi      = BB_SD_PIN_MOSI;
@@ -302,6 +320,11 @@ void app_main(void)
 
         if (bb_mpu6050_init(&mpu_cfg) == ESP_OK && bb_mpu6050_self_test() == ESP_OK) {
             s_mpu_ok = true;
+            bb_mpu6050_sample_t s = {0};
+            if (bb_mpu6050_read_sample(&s) == ESP_OK) {
+                ESP_LOGI(TAG, "MPU6050 boot sample: ax=%ld ay=%ld az=%ld mg",
+                         (long)s.accel_x_mg, (long)s.accel_y_mg, (long)s.accel_z_mg);
+            }
         } else {
             ESP_LOGE(TAG, "MPU6050 init/self-test failed");
         }
@@ -309,23 +332,28 @@ void app_main(void)
         ESP_LOGW(TAG, "MPU6050 pins TBD (GPIO_NUM_NC)");
     }
 
-    /* 4. Init ADXL345 (SPI3_HOST) if physical pins are configured. */
-    if (BB_ADXL_PIN_CS != GPIO_NUM_NC) {
-        bb_adxl345_config_t adxl_cfg = BB_ADXL345_CONFIG_DEFAULT();
-        adxl_cfg.host_id        = BB_ADXL_SPI_HOST;
-        adxl_cfg.mosi_io_num    = BB_ADXL_PIN_MOSI;
-        adxl_cfg.miso_io_num    = BB_ADXL_PIN_MISO;
-        adxl_cfg.sclk_io_num    = BB_ADXL_PIN_SCLK;
-        adxl_cfg.cs_io_num      = BB_ADXL_PIN_CS;
-        adxl_cfg.clock_speed_hz = BB_ADXL_CLK_HZ;
+    /* 4. Init BMI160 (SPI3_HOST) if physical pins are configured. */
+    if (BB_BMI160_PIN_CS != GPIO_NUM_NC) {
+        bb_bmi160_config_t bmi_cfg = BB_BMI160_CONFIG_DEFAULT();
+        bmi_cfg.host_id        = BB_BMI160_SPI_HOST;
+        bmi_cfg.mosi_io_num    = BB_BMI160_PIN_MOSI;
+        bmi_cfg.miso_io_num    = BB_BMI160_PIN_MISO;
+        bmi_cfg.sclk_io_num    = BB_BMI160_PIN_SCLK;
+        bmi_cfg.cs_io_num      = BB_BMI160_PIN_CS;
+        bmi_cfg.clock_speed_hz = BB_BMI160_CLK_HZ;
 
-        if (bb_adxl345_init(&adxl_cfg) == ESP_OK && bb_adxl345_self_test() == ESP_OK) {
-            s_adxl_ok = true;
+        if (bb_bmi160_init(&bmi_cfg) == ESP_OK && bb_bmi160_self_test() == ESP_OK) {
+            s_bmi160_ok = true;
+            bb_bmi160_sample_t s = {0};
+            if (bb_bmi160_read_sample(&s) == ESP_OK) {
+                ESP_LOGI(TAG, "BMI160 boot sample: ax=%ld ay=%ld az=%ld mg",
+                         (long)s.accel_x_mg, (long)s.accel_y_mg, (long)s.accel_z_mg);
+            }
         } else {
-            ESP_LOGE(TAG, "ADXL345 init/self-test failed");
+            ESP_LOGE(TAG, "BMI160 init/self-test failed");
         }
     } else {
-        ESP_LOGW(TAG, "ADXL345 pins TBD (GPIO_NUM_NC)");
+        ESP_LOGW(TAG, "BMI160 pins TBD (GPIO_NUM_NC)");
     }
 
     /* 5. Initialize single-owner blackbox_core with static bounded buffers. */
@@ -364,6 +392,6 @@ void app_main(void)
         return;
     }
 
-    ESP_LOGI(TAG, "System tasks running (MPU=%d, ADXL=%d, SD=%d)",
-             (int)s_mpu_ok, (int)s_adxl_ok, (int)s_sd_ok);
+    ESP_LOGI(TAG, "System tasks running (MPU=%d, BMI160=%d, SD=%d)",
+             (int)s_mpu_ok, (int)s_bmi160_ok, (int)s_sd_ok);
 }

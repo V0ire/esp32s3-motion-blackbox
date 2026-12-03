@@ -99,7 +99,7 @@ static esp_err_t root_get_handler(httpd_req_t *req)
                      "<title>Motion Black Box</title></head><body>"
                      "<h2>ESP32-S3 Motion Event Black Box</h2>"
                      "<p><b>State:</b> %s | <b>Storage:</b> %s</p>"
-                     "<p><b>MPU6050 (I2C):</b> %s | <b>ADXL345 (SPI):</b> %s</p>"
+                     "<p><b>MPU6050 (I2C):</b> %s | <b>BMI160 (SPI):</b> %s</p>"
                      "<p><b>Events:</b> %lu | <b>Clients:</b> %u</p>"
                      "<h3>Finalized Event Logs</h3><ul>",
                      state_to_str(snap.state),

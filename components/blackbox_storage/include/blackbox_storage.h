@@ -107,7 +107,8 @@ typedef enum {
 typedef enum {
     BB_SENSOR_NONE        = 0,
     BB_SENSOR_MPU6050_I2C = 1, /**< Student 1: MPU6050 6-axis IMU over I2C */
-    BB_SENSOR_ADXL345_SPI = 2  /**< Student 2: ADXL345 3-axis accelerometer over SPI */
+    BB_SENSOR_ADXL345_SPI = 2, /**< Legacy alias: SPI motion sensor (numeric ID 2) */
+    BB_SENSOR_BMI160_SPI  = 2  /**< Student 2: BMI160 IMU over SPI (numeric ID 2) */
 } bb_sensor_id_t;
 
 /**

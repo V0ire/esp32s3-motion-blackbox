@@ -8,7 +8,9 @@ idf_component_register(
         blackbox_imu_spi
         blackbox_interface
     PRIV_REQUIRES
+        esp_driver_gpio
         esp_timer
         freertos
         log
+        nvs_flash
 )

@@ -32,6 +32,13 @@ static bool s_initialized = false;
 static int32_t s_accel_lsb_per_g = 4096;   /* Default +-8g */
 static int32_t s_gyro_lsb_per_10dps = 655; /* Default +-500 dps (65.5 LSB/dps) */
 
+static bool is_supported_mpu_id(uint8_t who_am_i)
+{
+    /* 0x68 = original MPU-6050; 0x70..0x75 = compatible MPU-65xx / modern GY-521 dies */
+    return (who_am_i == MPU6050_EXPECTED_WHO_AM_I) ||
+           (who_am_i >= 0x70U && who_am_i <= 0x75U);
+}
+
 static esp_err_t mpu6050_write_reg(uint8_t reg, uint8_t value)
 {
     uint8_t payload[2] = { reg, value };
@@ -149,14 +156,27 @@ esp_err_t bb_mpu6050_init(const bb_mpu6050_config_t *cfg)
         return err;
     }
 
-    /* Strict WHO_AM_I verification: reject non-MPU6050 devices (e.g. MPU9250 = 0x71). */
+    /* Verify WHO_AM_I against MPU-6050 (0x68) and register-compatible GY-521 variants (0x70..0x75). */
     uint8_t who_am_i = 0;
     err = mpu6050_read_regs(MPU6050_REG_WHO_AM_I, &who_am_i, 1);
-    if (err != ESP_OK || who_am_i != MPU6050_EXPECTED_WHO_AM_I) {
-        ESP_LOGE(TAG, "MPU6050 WHO_AM_I check failed at 0x%02X: got 0x%02X (expected 0x68), err=%s",
-                 cfg->dev_addr, who_am_i, esp_err_to_name(err));
+    if (err != ESP_OK || !is_supported_mpu_id(who_am_i)) {
+        if (err == ESP_OK) {
+            uint8_t pwr_mgmt_1 = 0;
+            esp_err_t pwr_err = mpu6050_read_regs(MPU6050_REG_PWR_MGMT_1, &pwr_mgmt_1, 1);
+            ESP_LOGE(TAG,
+                     "MPU6050 WHO_AM_I check failed at 0x%02X: got 0x%02X (expected 0x68 or 0x70..0x75), "
+                     "PWR_MGMT_1(0x6B)=0x%02X (%s)",
+                     cfg->dev_addr, who_am_i, pwr_mgmt_1, esp_err_to_name(pwr_err));
+        } else {
+            ESP_LOGE(TAG, "MPU6050 WHO_AM_I read failed at 0x%02X: err=%s",
+                     cfg->dev_addr, esp_err_to_name(err));
+        }
         mpu6050_cleanup_handles();
         return (err != ESP_OK) ? err : ESP_ERR_NOT_FOUND;
+    }
+    if (who_am_i != MPU6050_EXPECTED_WHO_AM_I) {
+        ESP_LOGW(TAG, "GY-521 compatible variant detected at 0x%02X (WHO_AM_I=0x%02X)",
+                 cfg->dev_addr, who_am_i);
     }
 
     /* Clear sleep bit & select X-gyro PLL reference, then wait 35 ms for PLL wake-up. */
@@ -258,7 +278,7 @@ esp_err_t bb_mpu6050_self_test(void)
 
     uint8_t who_am_i = 0;
     esp_err_t err = mpu6050_read_regs(MPU6050_REG_WHO_AM_I, &who_am_i, 1);
-    if (err != ESP_OK || who_am_i != MPU6050_EXPECTED_WHO_AM_I) {
+    if (err != ESP_OK || !is_supported_mpu_id(who_am_i)) {
         return (err != ESP_OK) ? err : ESP_ERR_NOT_FOUND;
     }
 

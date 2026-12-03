@@ -1,7 +1,7 @@
 # System Architecture & Technical Reference
 
 **Target:** ESP32-S3 · ESP-IDF `v5.4` (C11, FreeRTOS)  
-**Scope:** Dual-IMU motion event recorder (`MPU6050` I2C, `ADXL345` SPI, `microSD` SPI CSV v1 + CRC-32, Wi-Fi SoftAP/HTTP, LED / optional `SSD1306` OLED).
+**Scope:** Dual-IMU motion event recorder (`MPU6050` I2C, `BMI160` SPI, `microSD` SPI CSV v1 + CRC-32, Wi-Fi SoftAP/HTTP, LED / optional `SSD1306` OLED).
 
 ---
 
@@ -14,7 +14,7 @@
 ```mermaid
 flowchart LR
     MPU(["MPU6050 IMU\nI2C_NUM_0 (0x68)"])
-    ADXL(["ADXL345 Accel\nSPI3_HOST Mode 3"])
+    BMI(["BMI160 IMU\nSPI3_HOST Mode 0"])
 
     subgraph C1["ESP32-S3 Core 1: Hard Real-Time"]
         CAP["capture_core_task\nPrio 10 • 100 Hz\nIMUs + blackbox_core"]
@@ -32,7 +32,7 @@ flowchart LR
     USER(["Phone / PC Browser\nSoftAP Client"])
 
     MPU ==>|"I2C_NUM_0"| CAP
-    ADXL ==>|"SPI3_HOST"| CAP
+    BMI ==>|"SPI3_HOST"| CAP
     CAP ==> MEM
     MEM -.->|"q_write_req (frozen)"| WRT
     WRT -.->|"q_write_done (token)"| CAP
@@ -108,13 +108,13 @@ sequenceDiagram
 | Component / Header | Public Structs & Units | Error Contract | Ownership, Lifetime & Concurrency Rules |
 |---|---|---|---|
 | **IMU I2C** (`blackbox_imu_i2c.h`) | `bb_mpu6050_sample_t`: `int64_t timestamp_us`, `int32_t accel_{x,y,z}_mg`, `int32_t gyro_{x,y,z}_mdps`, `int16_t temp_c_x100` | `esp_err_t` (`ESP_OK`, `ESP_ERR_INVALID_ARG/STATE`, `ESP_ERR_NOT_FOUND` on `WHO_AM_I != 0x68`) | Called only from Core 1. `<= 10 ms` I2C timeout; 35 ms wake-up delay. Reject `timestamp_us < 0` before uint64 cast. |
-| **IMU SPI** (`blackbox_imu_spi.h`) | `bb_adxl345_sample_t`: `int64_t timestamp_us`, `int32_t accel_{x,y,z}_mg` (Full-Res `±16g`, `256 LSB/g`) | `esp_err_t` (`ESP_OK`, `ESP_ERR_NOT_FOUND` on `DEVID != 0xE5`) | Called only from Core 1. Dedicated `SPI3_HOST` Mode 3 with `DMA_ATTR` static transfer buffers. |
+| **IMU SPI** (`blackbox_imu_spi.h`) | `bb_bmi160_sample_t`: `int64_t timestamp_us`, `int32_t accel_{x,y,z}_mg` (`±16g`, `2048 LSB/g`, 100 Hz) | `esp_err_t` (`ESP_OK`, `ESP_ERR_NOT_FOUND` on `CHIP_ID != 0xD1`, `ESP_ERR_INVALID_RESPONSE` on `PMU_STATUS`) | Called only from Core 1. Dedicated `SPI3_HOST` Mode 0 with `DMA_ATTR` static transfer buffers and `0x7F` SPI-mode switch. |
 | **Core** (`blackbox_core.h`) | `bb_sample_t`: `bb_core_sensor_id_t` (`BB_SENSOR_0/1`), `uint8_t valid`, `uint64_t timestamp_us`, `int32_t accel_mg[3]` (32 B). `bb_job_t`: immutable `samples`, `count`, `pre_count`, `trigger_index`, `trigger_timestamp_us`, `token`, `early_history`, `timed_out` | `bb_err_t` (`BB_OK`, `BB_ERR_ARG/STATE/STALE/TOKEN`); completion: `BB_COMPLETE_OK/FAIL` | **Single-owner on Core 1** (zero `mutex`). Uses `bb_core_init()` (avoids `libphy.a` `bb_init` collision). `event_buf` stays immutable until Core 1 calls `bb_complete()`. |
-| **Storage** (`blackbox_storage.h`, CSV v1) | `bb_storage_sample_t`: `uint64_t timestamp_us`, `int32_t offset_ms`, `uint8_t sensor_id` (`1=MPU6050`, `2=ADXL345`), `accel_{x,y,z}_mg`, `gyro_{x,y,z}_mdps`. `bb_event_record_t`: `format_version=1`, `event_id` (`1..0x0FFFFFFF`), `sample_count` (`1..2048`), IEEE 802.3 CRC-32 | `esp_err_t` (`ESP_OK`, `ESP_ERR_INVALID_ARG/STATE/SIZE`, `ESP_ERR_NO_MEM`, `ESP_ERR_INVALID_CRC`, `ESP_FAIL`) | Blocking write on Core 0 only. Static `mutex` serializes writes/list/verify/deinit. `bb_storage_get_status()` is lock-free (`__atomic_load_n`). `format_if_mount_failed` must remain `false`. |
+| **Storage** (`blackbox_storage.h`, CSV v1) | `bb_storage_sample_t`: `uint64_t timestamp_us`, `int32_t offset_ms`, `uint8_t sensor_id` (`1=MPU6050`, `2=BMI160`), `accel_{x,y,z}_mg`, `gyro_{x,y,z}_mdps`. `bb_event_record_t`: `format_version=1`, `event_id` (`1..0x0FFFFFFF`), `sample_count` (`1..2048`), IEEE 802.3 CRC-32 | `esp_err_t` (`ESP_OK`, `ESP_ERR_INVALID_ARG/STATE/SIZE`, `ESP_ERR_NO_MEM`, `ESP_ERR_INVALID_CRC`, `ESP_FAIL`) | Blocking write on Core 0 only. Static `mutex` serializes writes/list/verify/deinit. `bb_storage_get_status()` is lock-free (`__atomic_load_n`). `format_if_mount_failed` must remain `false`. |
 | **Interface** (`blackbox_interface.h`) | `bb_interface_status_t`: `bb_sys_state_t` (`BOOT/IDLE/RECORDING/FAULT`), `imu_i2c_ok`, `imu_spi_ok`, `sd_ok`, `event_count`, `ap_active`, `connected_clients` | `esp_err_t` (`bb_interface_init`, `bb_interface_start`) | Status snapshot guarded by `portMUX_TYPE` spinlock (copy struct only; zero I/O inside critical section). |
 
 **Implemented Integration Invariants (`main/main.c`):**
-1. **Sensor ID mapping:** `BB_SENSOR_0` -> `BB_SENSOR_MPU6050_I2C (1)`, `BB_SENSOR_1` -> `BB_SENSOR_ADXL345_SPI (2)`.
+1. **Sensor ID mapping:** `BB_SENSOR_0` -> `BB_SENSOR_MPU6050_I2C (1)`, `BB_SENSOR_1` -> `BB_SENSOR_BMI160_SPI (2)`.
 2. **Reboot `event_id` continuity:** `app_main()` scans existing `E*.CSV` files via `bb_storage_list_completed_events()` and starts `next_event_id = max_id + 1` so rebooted sessions never collide with finalized files.
 3. **Writer gyro policy:** `bb_sample_t` retains 3-axis acceleration (32 B); `storage_writer_task` computes `offset_ms` and zero-fills `gyro_*_mdps`.
 4. **FATFS/VFS HTTP concurrency:** HTTP handlers never call raw `opendir()`/`stat()`. Listing uses `bb_storage_list_completed_events()`; downloads validate `bb_storage_is_completed_event_filename()` and stream 1 KiB chunks via reader-lease (`open_completed_event` / `read_event_chunk` / `close_event_reader`) outside the Storage `mutex` with `CONFIG_FATFS_FS_LOCK=16`.
@@ -146,7 +146,7 @@ sequenceDiagram
 | Bus / Peripheral | Owner | Mode / Clock | `board_config.h` Status |
 |---|---|---|---|
 | `SPI2_HOST` (`microSD`) | `blackbox_storage` (`manage_spi_bus=true`) | SPI Mode 0, `10 MHz` default (`4–20 MHz`), `max_transfer_sz=4000` | `GPIO_NUM_NC` (`TBD`) |
-| `SPI3_HOST` (`ADXL345`) | `blackbox_imu_spi` (`manage_spi_bus=true`) | SPI Mode 3, `2 MHz`, separate from `SPI2_HOST` | `GPIO_NUM_NC` (`TBD`) |
+| `SPI3_HOST` (`BMI160`) | `blackbox_imu_spi` (`manage_spi_bus=true`) | SPI Mode 0, `2 MHz`, separate from `SPI2_HOST` | `GPIO_NUM_NC` (`TBD`) |
 | `I2C_NUM_0` (`MPU6050`) | `blackbox_imu_i2c` | `400 kHz` (`driver/i2c_master.h`), addr `0x68` | `GPIO_NUM_NC` (`TBD`) |
 | `I2C_NUM_1` *(preferred)* or shared `I2C_NUM_0` (`OLED`) | `blackbox_interface` (`BB_ENABLE_OLED=0`) | `400 kHz` (`driver/i2c_master.h`), addr `0x3C` | `GPIO_NUM_NC` (`TBD`) |
 | Status LED | `blackbox_interface` | GPIO Output (strict **3.3V** logic everywhere) | `GPIO_NUM_NC` (`TBD`) |
