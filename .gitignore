@@ -12,3 +12,9 @@ managed_components/
 *.map
 .DS_Store
 Thumbs.db
+
+# Local workflow & agent notes (not for repository push)
+AGENTS.md
+harness/
+docs/STATUS.md
+docs/GOALS.md

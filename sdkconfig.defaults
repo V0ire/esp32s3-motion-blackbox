@@ -1,14 +1,19 @@
-# Target microcontroller: ESP32-S3 (>= 4 MB Flash)
+# Target microcontroller: ESP32-S3-WROOM-1-N16R8 (16 MB Quad Flash + 8 MB Octal PSRAM)
 CONFIG_IDF_TARGET="esp32s3"
-CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+
+# Native Octal PSRAM for static 5s+5s capture & writer staging buffers (EXT_RAM_BSS_ATTR)
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 
 # Custom partition table (2 MB factory app for Wi-Fi SoftAP + HTTP + FATFS + Core)
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
-# FATFS settings for microSD event storage
-CONFIG_FATFS_LFN_HEAP=y
-CONFIG_FATFS_MAX_LFN=64
+# FATFS settings for microSD event storage (strict 8.3 filenames; no heap LFN)
+CONFIG_FATFS_LFN_NONE=y
 CONFIG_FATFS_FS_LOCK=16
 
 # FreeRTOS & System diagnostics

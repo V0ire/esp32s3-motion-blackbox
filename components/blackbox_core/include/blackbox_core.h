@@ -24,12 +24,13 @@ typedef enum {
     BB_SENSOR_COUNT = 2
 } bb_core_sensor_id_t;
 
-/** One contextual sample. Acceleration is in milli-g, timestamps in microseconds. */
+/** One sample. Accel is in milli-g, gyro is in milli-deg/s, timestamp is in us (40 B aligned). */
 typedef struct {
     bb_core_sensor_id_t sensor;
     uint8_t valid;         /**< 1 = acceleration is usable; invalid samples never trigger */
     uint64_t timestamp_us; /**< monotonic microseconds from the owner's clock */
     int32_t accel_mg[3];
+    int32_t gyro_mdps[3];  /**< angular rate in milli-deg/s (0 for accel-only sensors) */
 } bb_sample_t;
 
 /** Capture thresholds. Windows are record counts, not seconds. */

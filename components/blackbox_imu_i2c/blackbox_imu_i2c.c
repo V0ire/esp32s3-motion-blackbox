@@ -19,6 +19,7 @@ static const char *TAG = "bb_imu_i2c";
 
 #define MPU6050_EXPECTED_WHO_AM_I   0x68
 #define MPU6050_I2C_TIMEOUT_MS      10
+#define MPU6050_RESET_DELAY_MS      100
 #define MPU6050_WAKEUP_DELAY_MS     35
 #define MPU6050_SETTLE_DELAY_MS     10
 #define MPU6050_MIN_SCL_HZ          10000U
@@ -179,8 +180,12 @@ esp_err_t bb_mpu6050_init(const bb_mpu6050_config_t *cfg)
                  cfg->dev_addr, who_am_i);
     }
 
-    /* Clear sleep bit & select X-gyro PLL reference, then wait 35 ms for PLL wake-up. */
-    err = mpu6050_write_reg(MPU6050_REG_PWR_MGMT_1, 0x01);
+    /* Reset device to known defaults across MCU soft resets, then wake on X-gyro PLL. */
+    err = mpu6050_write_reg(MPU6050_REG_PWR_MGMT_1, 0x80);
+    if (err == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(MPU6050_RESET_DELAY_MS));
+        err = mpu6050_write_reg(MPU6050_REG_PWR_MGMT_1, 0x01);
+    }
     if (err == ESP_OK) {
         vTaskDelay(pdMS_TO_TICKS(MPU6050_WAKEUP_DELAY_MS));
         /* DLPF_CFG = 3 (~44 Hz bandwidth, 1 kHz internal gyro rate) */

@@ -32,9 +32,10 @@ static const char *TAG = "bb_imu_spi";
 #define BMI160_CMD_ACC_NORMAL       0x11U
 #define BMI160_CMD_SOFT_RESET       0xB6U
 
-/* Timing Constraints (datasheet: t_idle_suspend >= 450 us, accel wake <= 3.8 ms) */
+/* Timing Constraints (datasheet: t_idle_suspend >= 450 us, accel wake <= 3.8 ms + 10 ms 100 Hz ODR) */
 #define BMI160_SUSPEND_DELAY_MS     2U
-#define BMI160_ACCEL_WAKE_DELAY_MS  5U
+/* Wait 15 ms (3.8 ms wake + one 100 Hz conversion) so sample 0 is valid. */
+#define BMI160_ACCEL_WAKE_DELAY_MS  15U
 #define BMI160_SOFT_RESET_DELAY_MS  15U
 
 #define BMI160_MIN_CLK_HZ           100000

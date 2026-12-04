@@ -43,6 +43,7 @@ static int
 feed3(bb_core_sensor_id_t sensor, uint64_t ts, int32_t x) {
     bb_sample_t sample;
 
+    memset(&sample, 0, sizeof(sample));
     sample.sensor = sensor;
     sample.valid = 1;
     sample.timestamp_us = ts;
@@ -184,6 +185,7 @@ test_zero_windows(void) {
     assert(bb_core_init(&core, &cfg, tiny_history, sizeof(tiny_history), tiny_events, 1) == BB_OK);
     { /* scoped: feed through the shared context helpers is unavailable here */
         bb_sample_t sample;
+        memset(&sample, 0, sizeof(sample));
         sample.sensor = BB_SENSOR_0;
         sample.valid = 1;
         sample.accel_mg[0] = 1000;
@@ -311,11 +313,11 @@ test_ordering_and_rejects(void) {
     assert(feed3(BB_SENSOR_0, 9, 0) == BB_ERR_STALE);
     assert(feed3(BB_SENSOR_1, 5, 0) == BB_ERR_STALE); /* older than the latest accepted sample */
 
-    sample = (bb_sample_t){BB_SENSOR_0, 0, 20, {1000, 0, 0}};
+    sample = (bb_sample_t){BB_SENSOR_0, 0, 20, {1000, 0, 0}, {0, 0, 0}};
     assert(bb_ingest(&g_core, &sample) == BB_ERR_ARG); /* invalid sample cannot trigger */
     assert(g_core.state == BB_STATE_MONITORING);
 
-    sample = (bb_sample_t){(bb_core_sensor_id_t)2, 1, 21, {0, 0, 0}};
+    sample = (bb_sample_t){(bb_core_sensor_id_t)2, 1, 21, {0, 0, 0}, {0, 0, 0}};
     assert(bb_ingest(&g_core, &sample) == BB_ERR_ARG);
 
     assert(bb_tick(&g_core, 100) == BB_OK);
@@ -427,7 +429,7 @@ test_rejected_selected_sample_breaks_streak(void) {
     assert(feed3(BB_SENSOR_0, 2, 1000) == BB_OK); /* streak 1 again */
     assert(g_core.state == BB_STATE_MONITORING);
 
-    invalid = (bb_sample_t){BB_SENSOR_0, 0, 3, {1000, 0, 0}};
+    invalid = (bb_sample_t){BB_SENSOR_0, 0, 3, {1000, 0, 0}, {0, 0, 0}};
     assert(bb_ingest(&g_core, &invalid) == BB_ERR_ARG); /* invalid selected input resets it */
     assert(feed3(BB_SENSOR_0, 4, 1000) == BB_OK);
     assert(g_core.state == BB_STATE_MONITORING);

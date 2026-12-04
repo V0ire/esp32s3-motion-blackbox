@@ -1211,6 +1211,106 @@ static int test_reader_lease_and_deinit_safety(void)
     return 1;
 }
 
+static int test_write_failure_recovery(void)
+{
+    bb_storage_config_t cfg = make_valid_test_config();
+    bb_storage_test_faults_t faults;
+    bb_event_record_t ev;
+    bb_storage_sample_t sample;
+    char final_path[BB_STORAGE_MAX_PATH_LEN];
+
+    reset_test_env();
+    TEST_ASSERT(bb_storage_init(&cfg) == ESP_OK, "init ok");
+
+    memset(&ev, 0, sizeof(ev));
+    memset(&sample, 0, sizeof(sample));
+    ev.format_version = BB_STORAGE_FORMAT_VERSION;
+    ev.sample_rate_hz = 100U;
+    ev.event_id = 0x55UL;
+    ev.trigger_timestamp_us = 5000ULL;
+    sample.timestamp_us = 5000ULL;
+    sample.sensor_id = BB_SENSOR_MPU6050_I2C;
+    sample.accel_z_mg = 1000;
+    sample.gyro_x_mdps = 2500;
+    ev.samples = &sample;
+    ev.sample_count = 1U;
+
+    /* Inject fsync failure, then rename failure, then verify clean recovery write */
+    memset(&faults, 0, sizeof(faults));
+    faults.fail_fsync = true;
+    bb_storage_test_set_faults(&faults);
+    TEST_ASSERT(bb_storage_write_event(&ev, final_path, sizeof(final_path)) == ESP_FAIL, "fsync fails");
+    TEST_ASSERT(final_path[0] == '\0', "final_path cleared on fsync fail");
+    TEST_ASSERT(bb_storage_get_status() == BB_STORAGE_STATUS_WRITE_ERROR, "status WRITE_ERROR");
+
+    memset(&faults, 0, sizeof(faults));
+    faults.fail_rename = true;
+    bb_storage_test_set_faults(&faults);
+    TEST_ASSERT(bb_storage_write_event(&ev, final_path, sizeof(final_path)) == ESP_FAIL, "rename fails");
+
+    bb_storage_test_reset_faults();
+    TEST_ASSERT(bb_storage_write_event(&ev, final_path, sizeof(final_path)) == ESP_OK, "recovery write ok");
+    TEST_ASSERT(bb_storage_get_status() == BB_STORAGE_STATUS_READY, "status recovered to READY");
+    TEST_ASSERT(bb_storage_verify_event_file(final_path, 0x55UL, 1U) == ESP_OK, "recovered file verifies");
+
+    TEST_ASSERT(bb_storage_deinit() == ESP_OK, "deinit ok");
+    return 1;
+}
+
+static int test_reader_lease_during_write_failure(void)
+{
+    bb_storage_config_t cfg = make_valid_test_config();
+    bb_storage_test_faults_t faults;
+    bb_event_record_t ev1, ev2;
+    bb_storage_sample_t sample;
+    bb_storage_event_reader_t *reader = NULL;
+    uint64_t fsize = 0ULL;
+    uint8_t buf[64];
+    size_t nread = 0U, total = 0U;
+
+    reset_test_env();
+    TEST_ASSERT(bb_storage_init(&cfg) == ESP_OK, "init ok");
+
+    memset(&sample, 0, sizeof(sample));
+    sample.timestamp_us = 10000ULL;
+    sample.sensor_id = BB_SENSOR_MPU6050_I2C;
+    sample.accel_x_mg = 2100;
+    sample.gyro_z_mdps = -1500;
+
+    memset(&ev1, 0, sizeof(ev1));
+    ev1.format_version = BB_STORAGE_FORMAT_VERSION;
+    ev1.sample_rate_hz = 100U;
+    ev1.event_id = 0x60UL;
+    ev1.trigger_timestamp_us = 10000ULL;
+    ev1.samples = &sample;
+    ev1.sample_count = 1U;
+    TEST_ASSERT(bb_storage_write_event(&ev1, NULL, 0U) == ESP_OK, "seed event 0x60");
+
+    /* Open reader lease on completed event, then trigger a failing write on event 0x61 */
+    TEST_ASSERT(bb_storage_open_completed_event("E0000060.CSV", &reader, &fsize) == ESP_OK, "open reader");
+    TEST_ASSERT(bb_storage_get_active_reader_count() == 1U, "reader active");
+
+    ev2 = ev1;
+    ev2.event_id = 0x61UL;
+    memset(&faults, 0, sizeof(faults));
+    faults.fail_write_io = true;
+    bb_storage_test_set_faults(&faults);
+    TEST_ASSERT(bb_storage_write_event(&ev2, NULL, 0U) == ESP_FAIL, "concurrent write fails cleanly");
+    bb_storage_test_reset_faults();
+
+    /* Existing reader must still finish reading exact bytes and close cleanly */
+    do {
+        TEST_ASSERT(bb_storage_read_event_chunk(reader, buf, sizeof(buf), &nread) == ESP_OK, "chunk ok");
+        total += nread;
+    } while (nread > 0U);
+    TEST_ASSERT(total == (size_t)fsize, "reader unaffected by failed write");
+    TEST_ASSERT(bb_storage_close_event_reader(reader) == ESP_OK, "close reader");
+    TEST_ASSERT(bb_storage_get_active_reader_count() == 0U, "no leaked reader");
+
+    TEST_ASSERT(bb_storage_deinit() == ESP_OK, "deinit ok");
+    return 1;
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1230,6 +1330,8 @@ int main(void)
     RUN_TEST(test_fault_injection_recovery_and_listing);
     RUN_TEST(test_reader_lease_and_deinit_safety);
     RUN_TEST(test_concurrent_multithreaded_access);
+    RUN_TEST(test_write_failure_recovery);
+    RUN_TEST(test_reader_lease_during_write_failure);
 
     reset_test_env();
 

@@ -1,17 +1,8 @@
 /*
  * SPDX-FileCopyrightText: 2026 Embedded Event Black Box Team (UNPAD)
- *
  * SPDX-License-Identifier: MIT
  *
- * Component: blackbox_storage
- * Purpose:   Reusable ESP-IDF component for persisting motion event recordings
- *            to a FAT-formatted microSD card over SPI (SDSPI).
- *
- * Official Espressif References Consulted (ESP-IDF v5.4 for ESP32-S3):
- * - FATFS VFS API: https://docs.espressif.com/projects/esp-idf/en/v5.4/esp32s3/api-reference/storage/fatfs.html
- * - SDSPI Host Driver: https://docs.espressif.com/projects/esp-idf/en/v5.4/esp32s3/api-reference/peripherals/sdspi_host.html
- * - Shared SPI Bus notes: https://docs.espressif.com/projects/esp-idf/en/v5.4/esp32s3/api-reference/peripherals/sdspi_share.html
- * - SDSPI Example (v5.4): https://github.com/espressif/esp-idf/tree/v5.4/examples/storage/sd_card/sdspi
+ * blackbox_storage: FAT32 microSD CSV v1 event writer and reader-lease component (SDSPI).
  */
 
 #include "blackbox_storage.h"
@@ -130,6 +121,7 @@ typedef struct {
     bb_storage_stats_t  stats;
     uint32_t            active_readers;
     bb_storage_event_reader_t reader_slots[BB_STORAGE_MAX_READER_SLOTS];
+    char                line_buf[384];
 #if defined(__GNUC__) || defined(__clang__)
     int                 status_atomic;
 #else
@@ -808,7 +800,7 @@ esp_err_t bb_storage_format_event_csv(const bb_event_record_t *event,
     size_t i;
     uint32_t crc;
     int rc;
-    char line[384];
+    char line[160];
 
     if (out_len != NULL) {
         *out_len = 0U;
@@ -823,13 +815,16 @@ esp_err_t bb_storage_format_event_csv(const bb_event_record_t *event,
     }
     out_buf[0] = '\0';
 
-    rc = format_event_header_text(event, line, sizeof(line));
-    if (rc <= 0 || (size_t)rc >= sizeof(line)) {
+    rc = format_event_header_text(event, out_buf, buf_size);
+    if (rc <= 0) {
+        out_buf[0] = '\0';
         return ESP_FAIL;
     }
-    if (!append_str(out_buf, buf_size, &pos, line)) {
+    if ((size_t)rc >= buf_size) {
+        out_buf[0] = '\0';
         return ESP_ERR_INVALID_SIZE;
     }
+    pos = (size_t)rc;
 
     for (i = 0U; i < event->sample_count; i++) {
         rc = format_sample_row_text(i, &event->samples[i], line, sizeof(line));
@@ -909,6 +904,32 @@ esp_err_t bb_storage_init(const bb_storage_config_t *cfg)
             return err;
         }
         bus_initialized_here = true;
+
+        /* Enable internal pull-ups on SD SPI lines inside storage HAL before SDSPI mount. */
+        const gpio_num_t pull_pins[3] = { cfg->gpio_mosi, cfg->gpio_miso, cfg->gpio_sclk };
+        for (size_t p = 0U; p < 3U; p++) {
+            err = gpio_set_pull_mode(pull_pins[p], GPIO_PULLUP_ONLY);
+            if (err != ESP_OK) {
+                BB_LOGE("gpio_set_pull_mode(GPIO%d) failed: 0x%x", (int)pull_pins[p], (unsigned)err);
+                (void)spi_bus_free(cfg->host_id);
+                bb_set_status(BB_STORAGE_STATUS_MOUNT_FAILED);
+                s_ctx.stats.last_error = err;
+                bb_unlock();
+                return err;
+            }
+        }
+    }
+
+    err = gpio_set_pull_mode(cfg->gpio_cs, GPIO_PULLUP_ONLY);
+    if (err != ESP_OK) {
+        BB_LOGE("gpio_set_pull_mode(CS=GPIO%d) failed: 0x%x", (int)cfg->gpio_cs, (unsigned)err);
+        if (bus_initialized_here) {
+            (void)spi_bus_free(cfg->host_id);
+        }
+        bb_set_status(BB_STORAGE_STATUS_MOUNT_FAILED);
+        s_ctx.stats.last_error = err;
+        bb_unlock();
+        return err;
     }
 
     /*
@@ -1179,7 +1200,8 @@ static esp_err_t write_event_to_paths_locked(const bb_event_record_t *event,
     int rc;
     int saved_errno = 0;
     uint32_t crc;
-    char line[384];
+    char *line = s_ctx.line_buf;
+    const size_t line_size = sizeof(s_ctx.line_buf);
 
     if (out_bytes_written != NULL) {
         *out_bytes_written = 0U;
@@ -1223,8 +1245,8 @@ static esp_err_t write_event_to_paths_locked(const bb_event_record_t *event,
     }
 #endif
 
-    rc = format_event_header_text(event, line, sizeof(line));
-    if (rc <= 0 || (size_t)rc >= sizeof(line)) {
+    rc = format_event_header_text(event, line, line_size);
+    if (rc <= 0 || (size_t)rc >= line_size) {
         err = ESP_FAIL;
         goto cleanup_error;
     }
@@ -1252,8 +1274,8 @@ static esp_err_t write_event_to_paths_locked(const bb_event_record_t *event,
         }
 #endif
 
-        rc = format_sample_row_text(i, &event->samples[i], line, sizeof(line));
-        if (rc <= 0 || (size_t)rc >= sizeof(line)) {
+        rc = format_sample_row_text(i, &event->samples[i], line, line_size);
+        if (rc <= 0 || (size_t)rc >= line_size) {
             err = ESP_FAIL;
             goto cleanup_error;
         }
@@ -1275,8 +1297,8 @@ static esp_err_t write_event_to_paths_locked(const bb_event_record_t *event,
 #endif
 
     crc = bb_storage_compute_samples_crc32(event->samples, event->sample_count);
-    rc = format_event_footer_text(event->sample_count, crc, line, sizeof(line));
-    if (rc <= 0 || (size_t)rc >= sizeof(line)) {
+    rc = format_event_footer_text(event->sample_count, crc, line, line_size);
+    if (rc <= 0 || (size_t)rc >= line_size) {
         err = ESP_FAIL;
         goto cleanup_error;
     }
@@ -1552,7 +1574,8 @@ static esp_err_t verify_event_file_locked(const char *file_path,
                                           size_t expected_sample_count)
 {
     FILE *fp;
-    char line[384];
+    char *line = s_ctx.line_buf;
+    const size_t line_size = sizeof(s_ctx.line_buf);
     bool has_format_header = false;
     bool has_event_id = false;
     bool has_trigger_ts = false;
@@ -1578,8 +1601,8 @@ static esp_err_t verify_event_file_locked(const char *file_path,
         return ESP_ERR_NOT_FOUND;
     }
 
-    while (fgets(line, sizeof(line), fp) != NULL) {
-        if (!strip_line_ending(line, sizeof(line), fp) || line[0] == '\0' || has_end_footer) {
+    while (fgets(line, (int)line_size, fp) != NULL) {
+        if (!strip_line_ending(line, line_size, fp) || line[0] == '\0' || has_end_footer) {
             fclose(fp);
             return ESP_FAIL;
         }
@@ -1823,11 +1846,114 @@ esp_err_t bb_storage_list_completed_events(char out_filenames[][BB_STORAGE_MAX_F
     return ESP_OK;
 }
 
+esp_err_t bb_storage_find_max_event_id(uint32_t *out_max_id, size_t *out_event_count)
+{
+    uint32_t max_id = 0UL;
+    size_t count = 0U;
+
+    if (out_max_id == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *out_max_id = 0UL;
+    if (out_event_count != NULL) {
+        *out_event_count = 0U;
+    }
+
+    bb_lock();
+    if (!s_ctx.initialized || s_ctx.unmounting) {
+        bb_unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
+
+#if defined(BB_STORAGE_HOST_TEST) && defined(_WIN32)
+    {
+        char pattern[BB_STORAGE_MAX_PATH_LEN];
+        struct _finddata_t fileinfo;
+        intptr_t handle;
+
+        if (!join_mount_filename(s_ctx.mount_point, "*.*", pattern, sizeof(pattern))) {
+            bb_unlock();
+            return ESP_FAIL;
+        }
+        handle = _findfirst(pattern, &fileinfo);
+        if (handle == -1) {
+            bb_unlock();
+            return ESP_FAIL;
+        }
+        do {
+            if ((fileinfo.attrib & FILE_ATTRIBUTE_DIRECTORY) == 0U &&
+                bb_storage_is_completed_event_filename(fileinfo.name)) {
+                uint32_t id = 0UL;
+                char hex[8];
+                memcpy(hex, &fileinfo.name[1], 7U);
+                hex[7] = '\0';
+                if (parse_u32_hex(hex, 7U, &id) && id <= BB_STORAGE_MAX_EVENT_ID) {
+                    if (id > max_id) {
+                        max_id = id;
+                    }
+                    count++;
+                }
+            }
+        } while (_findnext(handle, &fileinfo) == 0);
+        _findclose(handle);
+    }
+#else
+    {
+        DIR *dir = opendir(s_ctx.mount_point);
+        struct dirent *entry;
+        if (dir == NULL) {
+            bb_unlock();
+            return ESP_FAIL;
+        }
+        while ((entry = readdir(dir)) != NULL) {
+            if (!bb_storage_is_completed_event_filename(entry->d_name)) {
+                continue;
+            }
+#ifdef DT_REG
+            if (entry->d_type != DT_UNKNOWN && entry->d_type != DT_REG) {
+                continue;
+            }
+            if (entry->d_type == DT_UNKNOWN)
+#endif
+            {
+                char entry_path[BB_STORAGE_MAX_PATH_LEN];
+                struct stat st;
+                if (!join_mount_filename(s_ctx.mount_point, entry->d_name,
+                                         entry_path, sizeof(entry_path)) ||
+                    stat(entry_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+                    continue;
+                }
+            }
+            {
+                uint32_t id = 0UL;
+                char hex[8];
+                memcpy(hex, &entry->d_name[1], 7U);
+                hex[7] = '\0';
+                if (parse_u32_hex(hex, 7U, &id) && id <= BB_STORAGE_MAX_EVENT_ID) {
+                    if (id > max_id) {
+                        max_id = id;
+                    }
+                    count++;
+                }
+            }
+        }
+        closedir(dir);
+    }
+#endif
+
+    *out_max_id = max_id;
+    if (out_event_count != NULL) {
+        *out_event_count = count;
+    }
+    bb_unlock();
+    return ESP_OK;
+}
+
 esp_err_t bb_storage_self_test(void)
 {
     static const bb_storage_sample_t test_samples[2] = {
         { 1000000ULL, -10, (uint8_t)BB_SENSOR_MPU6050_I2C,   15,  -20,  998, 110, -50, 10 },
-        { 1010000ULL,   0, (uint8_t)BB_SENSOR_ADXL345_SPI, 2450, -310, 1020,   0,   0,  0 }
+        { 1010000ULL,   0, (uint8_t)BB_SENSOR_BMI160_SPI,  2450, -310, 1020,   0,   0,  0 }
     };
 
     bb_event_record_t record;
@@ -1879,7 +2005,7 @@ esp_err_t bb_storage_self_test(void)
 
 
 /* =========================================================================
- * Runtime Info & Completed-Event Reader Lease API (Phase 11)
+ * Runtime Info & Completed-Event Reader Lease API
  * ========================================================================= */
 
 esp_err_t bb_storage_get_runtime_info(char *out_mount_point,
@@ -1960,34 +2086,36 @@ esp_err_t bb_storage_open_completed_event(const char *filename,
     }
 
     /* Open file outside the Storage mutex so slow I/O never blocks writers. */
+    errno = 0;
     fp = fopen(full_path, "rb");
     if (fp == NULL) {
+        int saved_errno = errno;
         bb_lock();
         slot->in_use = false;
         if (s_ctx.active_readers > 0U) {
             s_ctx.active_readers--;
         }
         bb_unlock();
-        return (errno == ENOENT || errno == 0) ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+        return (saved_errno == ENOENT || saved_errno == 0) ? ESP_ERR_NOT_FOUND : ESP_FAIL;
     }
 
-    long file_len;
-    if (fseek(fp, 0L, SEEK_END) != 0 || (file_len = ftell(fp)) < 0L || fseek(fp, 0L, SEEK_SET) != 0) {
-        fclose(fp);
-        bb_lock();
-        slot->in_use = false;
-        if (s_ctx.active_readers > 0U) {
-            s_ctx.active_readers--;
+    if (out_file_size != NULL) {
+        long file_len;
+        if (fseek(fp, 0L, SEEK_END) != 0 || (file_len = ftell(fp)) < 0L || fseek(fp, 0L, SEEK_SET) != 0) {
+            fclose(fp);
+            bb_lock();
+            slot->in_use = false;
+            if (s_ctx.active_readers > 0U) {
+                s_ctx.active_readers--;
+            }
+            bb_unlock();
+            return ESP_FAIL;
         }
-        bb_unlock();
-        return ESP_FAIL;
+        *out_file_size = (uint64_t)file_len;
     }
 
     slot->fp = fp;
     *out_reader = slot;
-    if (out_file_size != NULL) {
-        *out_file_size = (uint64_t)file_len;
-    }
     return ESP_OK;
 }
 
@@ -2021,15 +2149,17 @@ esp_err_t bb_storage_close_event_reader(bb_storage_event_reader_t *reader)
     if (reader == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!reader->in_use) {
+
+    bb_lock();
+    if (!reader->in_use || reader->fp == NULL) {
+        bb_unlock();
         return ESP_ERR_INVALID_STATE;
     }
-
     fp = reader->fp;
     reader->fp = NULL;
-    if (fp != NULL) {
-        fclose(fp);
-    }
+    bb_unlock();
+
+    fclose(fp);
 
     bb_lock();
     reader->in_use = false;

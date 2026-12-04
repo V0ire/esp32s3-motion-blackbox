@@ -4,13 +4,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "esp_err.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/** Operational system state displayed over SoftAP HTTP and local LED/OLED. */
+/** Operational state shown on the SoftAP portal and 128x32 OLED. */
 typedef enum {
     BB_STATE_BOOT = 0,
     BB_STATE_IDLE,
@@ -18,7 +19,7 @@ typedef enum {
     BB_STATE_FAULT
 } bb_sys_state_t;
 
-/** Thread-safe combined status snapshot from blackbox_core and Wi-Fi SoftAP. */
+/** Status snapshot shared between core_fsm_task, Wi-Fi SoftAP, HTTP, and OLED. */
 typedef struct {
     bb_sys_state_t state;
     bool imu_i2c_ok;
@@ -29,31 +30,22 @@ typedef struct {
     uint8_t connected_clients;
 } bb_interface_status_t;
 
-/**
- * @brief Optionally configure the status LED GPIO before calling bb_interface_init().
- *        Defaults to GPIO_NUM_NC (no GPIO driven until verified on physical hardware).
- */
-void bb_interface_set_led_gpio(gpio_num_t led_gpio);
+/** Configure the 128x32 SSD1306 OLED pins before bb_interface_init(). Pass GPIO_NUM_NC to disable. */
+void bb_interface_set_oled_i2c(i2c_port_t i2c_port, gpio_num_t sda_io, gpio_num_t scl_io, uint8_t addr);
 
-/**
- * @brief Initialize network interfaces, Wi-Fi SoftAP driver, and optional status LED.
- *        Safely tolerates pre-initialized esp_netif and default event loop.
- */
+/** Return remaining stack high-water mark in bytes for ui_oled_task (0 if not started). */
+uint32_t bb_interface_get_ui_stack_hwm_bytes(void);
+
+/** Initialize OLED (optional), netif, event loop, and Wi-Fi SoftAP driver. Returns ESP_OK or error. */
 esp_err_t bb_interface_init(void);
 
-/**
- * @brief Start Wi-Fi SoftAP, HTTP server (with Phase 11 reader-lease downloads), and UI task.
- */
+/** Start Wi-Fi SoftAP, Core 0 HTTP portal with reader-lease downloads, and 2 Hz OLED task. */
 esp_err_t bb_interface_start(void);
 
-/**
- * @brief Update core/subsystem status fields safely via internal spinlock.
- */
+/** Update subsystem status fields under the internal spinlock. */
 void bb_interface_update_status(const bb_interface_status_t *new_status);
 
-/**
- * @brief Read a coherent copy of the latest status snapshot safely via internal spinlock.
- */
+/** Read a consistent copy of the status snapshot under the internal spinlock. */
 bb_interface_status_t bb_interface_get_status(void);
 
 #ifdef __cplusplus

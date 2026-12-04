@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BLACKBOX_IMU_SPI_H
+#define BLACKBOX_IMU_SPI_H
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -10,27 +11,23 @@
 extern "C" {
 #endif
 
-/**
- * @brief BMI160 SPI driver configuration (ESP-IDF v5.4+ spi_master).
- */
+/** BMI160 SPI driver configuration (ESP-IDF spi_master, Mode 0). */
 typedef struct {
-    spi_host_device_t host_id; /**< SPI2_HOST or SPI3_HOST (prefer SPI3_HOST isolated from SD) */
-    gpio_num_t mosi_io_num;    /**< MOSI / SDA / SDI pin (ignored if manage_spi_bus = false) */
-    gpio_num_t miso_io_num;    /**< MISO / SDO / SA0 pin (ignored if manage_spi_bus = false) */
-    gpio_num_t sclk_io_num;    /**< SCLK / SCL pin (ignored if manage_spi_bus = false) */
-    gpio_num_t cs_io_num;      /**< BMI160 Chip Select (CSB) pin (required) */
-    int clock_speed_hz;        /**< SPI clock in Hz (100 kHz .. 10 MHz; default 2 MHz) */
-    bool manage_spi_bus;       /**< true = driver owns bus; false = shared externally initialized bus */
+    spi_host_device_t host_id; /**< SPI2_HOST or SPI3_HOST (use SPI3_HOST isolated from microSD) */
+    gpio_num_t mosi_io_num;    /**< MOSI / SDI pin (ignored when manage_spi_bus is false) */
+    gpio_num_t miso_io_num;    /**< MISO / SDO pin (ignored when manage_spi_bus is false) */
+    gpio_num_t sclk_io_num;    /**< SCLK pin (ignored when manage_spi_bus is false) */
+    gpio_num_t cs_io_num;      /**< Chip Select (CSB) pin (required) */
+    int clock_speed_hz;        /**< SPI clock in Hz (100 kHz to 10 MHz; default 2 MHz) */
+    bool manage_spi_bus;       /**< true: initialize SPI bus; false: use initialized bus */
 } bb_bmi160_config_t;
 
-/**
- * @brief Single 3-axis BMI160 accelerometer sample in fixed-point milli-g (mg).
- */
+/** One 3-axis BMI160 acceleration sample in fixed-point milli-g. */
 typedef struct {
-    int64_t timestamp_us; /**< Monotonic timestamp from esp_timer_get_time() */
-    int32_t accel_x_mg;   /**< X acceleration (milli-g) */
-    int32_t accel_y_mg;   /**< Y acceleration (milli-g) */
-    int32_t accel_z_mg;   /**< Z acceleration (milli-g) */
+    int64_t timestamp_us; /**< Monotonic timestamp in microseconds */
+    int32_t accel_x_mg;   /**< X acceleration in milli-g */
+    int32_t accel_y_mg;   /**< Y acceleration in milli-g */
+    int32_t accel_z_mg;   /**< Z acceleration in milli-g */
 } bb_bmi160_sample_t;
 
 #define BB_BMI160_CONFIG_DEFAULT() { \
@@ -43,11 +40,20 @@ typedef struct {
     .manage_spi_bus = true           \
 }
 
+/** Initialize the BMI160 over SPI Mode 0, soft-reset, and enable 100 Hz +-16g mode. */
 esp_err_t bb_bmi160_init(const bb_bmi160_config_t *cfg);
+
+/** Suspend the BMI160 accelerometer and release owned SPI handles. */
 esp_err_t bb_bmi160_deinit(void);
+
+/** Read one 6-byte acceleration burst using static DMA buffers and scale to mg. */
 esp_err_t bb_bmi160_read_sample(bb_bmi160_sample_t *out_sample);
+
+/** Verify CHIP_ID (0xD1), Normal PMU state, and read one test sample. */
 esp_err_t bb_bmi160_self_test(void);
 
 #ifdef __cplusplus
 }
 #endif
+
+#endif /* BLACKBOX_IMU_SPI_H */
